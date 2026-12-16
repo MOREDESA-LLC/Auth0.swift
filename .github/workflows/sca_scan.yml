@@ -1,12 +1,54 @@
-name: SCA
+name: Swift dependency audit (no repository secrets)
 
 on:
   push:
-    branches: ["master", "main", "**"]
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  snyk-cli:
-    uses: auth0/devsecops-tooling/.github/workflows/sca-scan.yml@main
-    with:
-      additional-arguments: "--exclude=README.md,.jfrog"
-    secrets: inherit
+  swift-dependency-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Resolve Swift dependencies
+        run: |
+          set -euo pipefail
+          swift --version
+          swift package resolve
+          test -s Package.resolved && test ! -L Package.resolved
+          jq -e '(.pins | length > 0) and all(.pins[]; (.state.version // "") != "")' Package.resolved >/dev/null
+      - name: Scan the resolved dependency list
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp"' EXIT
+          repo="$PWD"
+          cd "$tmp"
+          curl --fail --silent --show-error --location --proto '=https' --max-time 120 \
+            https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz -o trivy.tar.gz
+          printf '%s  %s\n' c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 trivy.tar.gz | sha256sum -c -
+          tar -xOzf trivy.tar.gz trivy > trivy
+          chmod 0500 trivy
+          ./trivy --cache-dir "$tmp/cache" image --download-db-only --no-progress --timeout 3m
+          for source in "$repo/Package.resolved" "$repo/Auth0.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"; do
+            test -s "$source" && test ! -L "$source"
+            jq -e '(.pins | length > 0) and all(.pins[]; (.state.version // "") != "")' "$source" >/dev/null
+            rm -f Package.resolved
+            install -m 0444 "$source" Package.resolved
+            printf 'Auditing %s\n' "${source#"$repo/"}"
+            ./trivy --cache-dir "$tmp/cache" fs --skip-db-update --offline-scan --scanners vuln \
+            --format json --list-all-pkgs --ignorefile /dev/null ./Package.resolved > findings.json
+          expected="$(jq '.pins | length' Package.resolved)"
+          jq -e --argjson expected "$expected" \
+            '([.Results[] | select(.Type == "swift") | .Packages[]] | length) == $expected' findings.json >/dev/null
+          jq -r '.Results[] | .Vulnerabilities[]? | [.VulnerabilityID, .PkgName, .Severity] | @tsv' findings.json
+            jq -e '[.Results[] | .Vulnerabilities[]?] | length == 0' findings.json >/dev/null
+          done
